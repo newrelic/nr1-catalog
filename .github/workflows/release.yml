@@ -7,8 +7,14 @@ on:
     paths:
       - "apps/**"
 
+# Pushes authenticate with OPENSOURCE_BOT_TOKEN, so the GITHUB_TOKEN only
+# needs read access.
 permissions:
   contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   THIRD_PARTY_GIT_AUTHOR_EMAIL: opensource+bot@newrelic.com
@@ -16,63 +22,55 @@ env:
 
 jobs:
   checkout-and-build-master:
-    # Pinned: the NR1 CLI installer uses apt-key, which ubuntu-latest (26.04) no longer ships.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       # Checkout PR branch and all history (not just last commit), so we can perform `git diff` below
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
           submodules: recursive
 
-      # Checkout submodules
-      # Note: Uses 8 jobs for checking out submodules quicker
-      #- name: Checkout submodules
-      #  shell: bash
-      #  run: |
-      #    # If your submodules are configured to use SSH instead of HTTPS please uncomment the following line
-      #    #git config --global url."https://github.com/".insteadOf "git@github.com:"
-      #    auth_header="$(git config --local --get http.https://github.com/.extraheader)"
-      #    git submodule sync --recursive
-      #    git -c "http.extraheader=$auth_header" -c protocol.version=2 submodule update --init --force --depth=1 --recursive --jobs 8
-
       # Get Submodule_name using Git Diff
       - name: Get/Set SUBMODULE_NAME
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
         run: |
-          git diff --submodule=log --diff-filter=AM ${{ github.event.before }} ${{ github.event.after }}
-          SUB_NAME=$(git diff --submodule=log --diff-filter=AM ${{ github.event.before }} ${{ github.event.after }} | awk '{for (I=1;I<=NF;I++) if ($I == "Submodule") {print $(I+1)};}')
+          git diff --submodule=log --diff-filter=AM "$BEFORE_SHA" "$AFTER_SHA"
+          SUB_NAME=$(git diff --submodule=log --diff-filter=AM "$BEFORE_SHA" "$AFTER_SHA" | awk '{for (I=1;I<=NF;I++) if ($I == "Submodule") {print $(I+1)};}')
 
           if [ -z "$SUB_NAME" ]; then
             echo "Error: Could not determine submodule name"
             exit 1
           else
-            echo "SUBMODULE_NAME=$SUB_NAME" >> $GITHUB_ENV
+            echo "SUBMODULE_NAME=$SUB_NAME" >> "$GITHUB_ENV"
           fi
 
       - name: Check SUBMODULE_NAME was set
         if: env.SUBMODULE_NAME != ''
         run: |
-          echo SUBMODULE_NAME: ${{ env.SUBMODULE_NAME }}
+          echo "SUBMODULE_NAME: $SUBMODULE_NAME"
 
       # Upload SUBMODULE_NAME as artifact to be used in other jobs
       - name: Create submodule_name.txt artifact
         if: env.SUBMODULE_NAME != ''
         run: |
-          echo ${{ env.SUBMODULE_NAME }} > submodule_name.txt
+          echo "$SUBMODULE_NAME" > submodule_name.txt
 
       - name: Upload SUBMODULE_NAME artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: submodule_name
           path: ./submodule_name.txt
 
       - name: Setup node
         if: env.SUBMODULE_NAME != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
 
       - name: Install Dependencies
         if: env.SUBMODULE_NAME != ''
@@ -82,9 +80,12 @@ jobs:
       - name: Install NR1 CLI
         if: env.SUBMODULE_NAME != ''
         run: |
-          curl -s https://cli.nr-ext.net/installer.sh | sudo bash
-          # nr1 update
-          # nr1 --version
+          sudo install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://cli.nr-ext.net/release.key | sudo gpg --dearmor -o /etc/apt/keyrings/newrelic-cli.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/newrelic-cli.gpg] https://cli.nr-ext.net/deb/ /" | sudo tee /etc/apt/sources.list.d/newrelic-cli.list
+          sudo apt-get update
+          sudo apt-get install -y nr1
+          nr1 --version
 
       - name: NR1 Nerdpack Build
         if: env.SUBMODULE_NAME != ''
@@ -97,38 +98,19 @@ jobs:
     env:
       MESSAGE: ${{ github.event.head_commit.message }}
     if: github.event_name != 'pull_request'
-    # Pinned: the NR1 CLI installer uses apt-key, which ubuntu-latest (26.04) no longer ships.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
           submodules: recursive
 
-      # Checkout submodules
-      # Note: Uses 8 jobs for checking out submodules quicker
-      #- name: Checkout submodules
-      #  shell: bash
-      #  run: |
-      #    # If your submodules are configured to use SSH instead of HTTPS please uncomment the following line
-      #    #git config --global url."https://github.com/".insteadOf "git@github.com:"
-      #    auth_header="$(git config --local --get http.https://github.com/.extraheader)"
-      #    git submodule sync --recursive
-      #    git -c "http.extraheader=$auth_header" -c protocol.version=2 submodule update --init --force --depth=1 --recursive --jobs 8
-      #    echo "Submodules directory listing after checkout:"
-      #    if command -v tree > /dev/null; then
-      #      echo "Directory tree after submodule checkout in lint job:"
-      #      tree
-      #    else
-      #      echo "Directory listing after submodule checkout (tree not available):"
-      #      ls -R
-      #    fi
-
       # Download submodule_name artifact
       - name: Download submodule_name artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: submodule_name
       - name: List files in the current directory
@@ -149,24 +131,29 @@ jobs:
             echo "Error: Could not determine submodule name from artifact"
             exit 1
           else
-            echo "SUBMODULE_NAME=$SUB_NAME" >> $GITHUB_ENV
-            echo SUBMODULE_NAME: $SUB_NAME
+            echo "SUBMODULE_NAME=$SUB_NAME" >> "$GITHUB_ENV"
+            echo "SUBMODULE_NAME: $SUB_NAME"
           fi
 
       # Install NR1 CLI - The map-global-uuid action needs the nr1 cli executable
       - name: Install NR1 CLI
         if: env.SUBMODULE_NAME != ''
+        env:
+          NR1_APPS_KEY_US: ${{ secrets.NR1_APPS_KEY_US }}
         run: |
-          curl -s https://cli.nr-ext.net/installer.sh | sudo bash
-          # nr1 update
-          # nr1 --version
-          nr1 profiles:add --name nr1-apps-us --api-key ${{ secrets.NR1_APPS_KEY_US }} --region us
+          sudo install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://cli.nr-ext.net/release.key | sudo gpg --dearmor -o /etc/apt/keyrings/newrelic-cli.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/newrelic-cli.gpg] https://cli.nr-ext.net/deb/ /" | sudo tee /etc/apt/sources.list.d/newrelic-cli.list
+          sudo apt-get update
+          sudo apt-get install -y nr1
+          nr1 --version
+          nr1 profiles:add --name nr1-apps-us --api-key "$NR1_APPS_KEY_US" --region us
 
       - name: Setup node
         if: env.SUBMODULE_NAME != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
 
       - name: compile map-global-uuid
         if: env.SUBMODULE_NAME != ''
@@ -189,57 +176,57 @@ jobs:
       - name: Check and Commit globals.json
         if: steps.uuid.outputs.globals-updated == 'true'
         run: |
-          git config user.email "${{ env.THIRD_PARTY_GIT_AUTHOR_EMAIL }}"
-          git config user.name "${{ env.THIRD_PARTY_GIT_AUTHOR_NAME }}"
+          git config user.email "$THIRD_PARTY_GIT_AUTHOR_EMAIL"
+          git config user.name "$THIRD_PARTY_GIT_AUTHOR_NAME"
           echo "globals.json was changed -- committing"
-          git commit globals.json -m "chore: Add new UUID for submodule: ${{ env.SUBMODULE_NAME }}"
+          git commit globals.json -m "chore: Add new UUID for submodule: $SUBMODULE_NAME"
 
       - name: Update Version File
         if: env.SUBMODULE_NAME != ''
         id: versions
         run: |
-          NERDPACK=${{ env.SUBMODULE_NAME }} # need to strip off the "apps/" portion of the submodule_name
-          SUBMODULE_VERSION=$(node -p "require('./${{ env.SUBMODULE_NAME }}/package.json').version")
+          NERDPACK=$SUBMODULE_NAME # need to strip off the "apps/" portion of the submodule_name
+          SUBMODULE_VERSION=$(node -p "require('./$SUBMODULE_NAME/package.json').version")
           CURRENT_VERSION=$(node -p "require('./versions.json')['${NERDPACK:5}']")
 
           if [[ $SUBMODULE_VERSION != $CURRENT_VERSION ]]; then
-            npm install -g json
+            npm install -g json@11.0.0
             echo "Updating versions.json"
             json -I -f versions.json -e "this['${NERDPACK:5}']='$SUBMODULE_VERSION'"
             cat versions.json
 
             echo "Versions.json updated -- committing"
-            git config user.email "${{ env.THIRD_PARTY_GIT_AUTHOR_EMAIL }}"
-            git config user.name "${{ env.THIRD_PARTY_GIT_AUTHOR_NAME }}"
-            git commit versions.json -m "chore: Updated version.json for submodule: ${{ env.SUBMODULE_NAME }}"
-            echo ::set-output name=versions_updated::true
+            git config user.email "$THIRD_PARTY_GIT_AUTHOR_EMAIL"
+            git config user.name "$THIRD_PARTY_GIT_AUTHOR_NAME"
+            git commit versions.json -m "chore: Updated version.json for submodule: $SUBMODULE_NAME"
+            echo "versions_updated=true" >> "$GITHUB_OUTPUT"
           else
-            echo "${{ env.SUBMODULE_NAME }} - Version not updated."
+            echo "$SUBMODULE_NAME - Version not updated."
           fi
 
+      # The token is only used in this step, rather than persisted by checkout
+      # where it would be readable by npm install scripts.
       - name: Push Commit
         if: steps.uuid.outputs.globals-updated == 'true' || steps.versions.outputs.versions_updated == 'true'
-        uses: ad-m/github-push-action@master
-        with:
-          github_token: ${{ secrets.OPENSOURCE_BOT_TOKEN }}
+        env:
+          GH_TOKEN: ${{ secrets.OPENSOURCE_BOT_TOKEN }}
+        run: |
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:master
 
       - name: Publish Nerdpack
         if: env.SUBMODULE_NAME != ''
+        working-directory: ./${{ env.SUBMODULE_NAME }}
         env:
           NR1_APPS_KEY_EU: ${{ secrets.NR1_APPS_KEY_EU }}
           NR1_APPS_KEY_STAGING: ${{ secrets.NR1_APPS_KEY_STAGING }}
-          # NR1_APPS_KEY_JP: ${{ secrets.NR1_APPS_KEY_JP }}
           NR1_REGION_EU: eu
           NR1_REGION_STAGING: staging
-          # NR1_REGION_JP: jp
         run: |
-          cd ${{ env.SUBMODULE_NAME }}
           npm install --legacy-peer-deps --ignore-scripts
 
           # US region was added previously when we installed the CLI, now add the other profiles
           nr1 profiles:add --name nr1-apps-staging --api-key "$NR1_APPS_KEY_STAGING" --region "$NR1_REGION_STAGING"
           nr1 profiles:add --name nr1-apps-eu --api-key "$NR1_APPS_KEY_EU" --region "$NR1_REGION_EU"
-          # nr1 profiles:add --name nr1-apps-jp --api-key "$NR1_APPS_KEY_JP" --region "$NR1_REGION_JP"
 
           # Set nr1-apps-us as current profile
           nr1 profiles:default --name=nr1-apps-us
@@ -298,34 +285,45 @@ jobs:
           nr1 catalog:submit
           echo "Catalog submitted [nr1-apps-eu]"
 
-          # Attempt to update the JP tag - retry logic implemented because sometimes it is not ready yet
-          # max_attempts=30
-          # attempt=1
-          # while [ $attempt -le $max_attempts ]; do
-          #     output=$(nr1 nerdpack:tag --profile=nr1-apps-jp 2>&1 || true)
-          #     if [[ "$output" == *"Error"* ]]; then
-          #         echo $output
-          #         echo "Not ready, retrying in 10s (Attempt $attempt/$max_attempts)"
-          #         sleep 10
-          #         ((attempt++))
-          #     else
-          #         break
-          #     fi
-          # done
-          # if [ $attempt -gt $max_attempts ]; then
-          #     echo "JP tagging failed after $max_attempts attempts"
-          #     exit 1
-          # fi
-          # echo "JP tagging succeeded after $attempt attempts"
-
-          # submit catalog for JP
-          # nr1 profiles:default --name=nr1-apps-jp
-          # echo "Submitting catalog to nr1-apps-jp..."
-          # nr1 catalog:submit
-          # echo "Catalog submitted [nr1-apps-jp]"
-
           # submit catalog for STAGING
           # nr1 profiles:default --name=nr1-apps-staging
           # echo "Submitting catalog to nr1-apps-staging..."
           # nr1 catalog:submit
           # echo "Catalog submitted [nr1-apps-staging]"
+
+      # JP runs as its own step after US and EU, so a JP failure is reported
+      # separately and doesn't stop the other regions from being published.
+      - name: Publish Nerdpack (JP)
+        if: env.SUBMODULE_NAME != ''
+        working-directory: ./${{ env.SUBMODULE_NAME }}
+        env:
+          NR1_APPS_KEY_JP: ${{ secrets.NR1_APPS_KEY_JP }}
+          NR1_REGION_JP: jp
+        run: |
+          nr1 profiles:add --name nr1-apps-jp --api-key "$NR1_APPS_KEY_JP" --region "$NR1_REGION_JP"
+
+          # Attempt to update the JP tag - retry logic implemented because sometimes it is not ready yet
+          max_attempts=30
+          attempt=1
+          while [ $attempt -le $max_attempts ]; do
+              output=$(nr1 nerdpack:tag --profile=nr1-apps-jp 2>&1 || true)
+              if [[ "$output" == *"Error"* ]]; then
+                  echo $output
+                  echo "Not ready, retrying in 10s (Attempt $attempt/$max_attempts)"
+                  sleep 10
+                  ((attempt++))
+              else
+                  break
+              fi
+          done
+          if [ $attempt -gt $max_attempts ]; then
+              echo "JP tagging failed after $max_attempts attempts"
+              exit 1
+          fi
+          echo "JP tagging succeeded after $attempt attempts"
+
+          # submit catalog for JP
+          nr1 profiles:default --name=nr1-apps-jp
+          echo "Submitting catalog to nr1-apps-jp..."
+          nr1 catalog:submit
+          echo "Catalog submitted [nr1-apps-jp]"
