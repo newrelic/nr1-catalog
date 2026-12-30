@@ -10,14 +10,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   checkout-and-build-pr:
-    # Pinned: the NR1 CLI installer uses apt-key, which ubuntu-latest (26.04) no longer ships.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # Checkout PR branch and all history (not just last commit), so we can perform `git diff` below
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -36,39 +40,42 @@ jobs:
 
       # Get Submodule_name using Git Diff
       - name: Get/Set SUBMODULE_NAME
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          git diff --submodule=log --diff-filter=AM ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }}
-          SUB_NAME=$(git diff --submodule=log --diff-filter=AM ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} | awk '{for (I=1;I<=NF;I++) if ($I == "Submodule") {print $(I+1)};}')
+          git diff --submodule=log --diff-filter=AM "$BASE_SHA" "$HEAD_SHA"
+          SUB_NAME=$(git diff --submodule=log --diff-filter=AM "$BASE_SHA" "$HEAD_SHA" | awk '{for (I=1;I<=NF;I++) if ($I == "Submodule") {print $(I+1)};}')
 
           if [ -z "$SUB_NAME" ]; then
             echo "Error: Could not determine submodule name"
             exit 1
           else
-            echo "SUBMODULE_NAME=$SUB_NAME" >> $GITHUB_ENV
+            echo "SUBMODULE_NAME=$SUB_NAME" >> "$GITHUB_ENV"
           fi
 
       - name: Check SUBMODULE_NAME was set
         if: env.SUBMODULE_NAME != ''
         run: |
-          echo SUBMODULE_NAME: ${{ env.SUBMODULE_NAME }}
+          echo "SUBMODULE_NAME: $SUBMODULE_NAME"
 
       # Upload SUBMODULE_NAME as artifact to be used in other jobs
       - name: Create submodule_name.txt artifact
         if: env.SUBMODULE_NAME != ''
         run: |
-          echo ${{ env.SUBMODULE_NAME }} > submodule_name.txt
+          echo "$SUBMODULE_NAME" > submodule_name.txt
 
       - name: Upload SUBMODULE_NAME artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: submodule_name
           path: ./submodule_name.txt
 
       - name: Setup node
         if: env.SUBMODULE_NAME != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
 
       - name: Install Dependencies
         if: env.SUBMODULE_NAME != ''
@@ -78,7 +85,11 @@ jobs:
       - name: Install NR1 CLI
         if: env.SUBMODULE_NAME != ''
         run: |
-          curl -s https://cli.nr-ext.net/installer.sh | sudo bash
+          sudo install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://cli.nr-ext.net/release.key | sudo gpg --dearmor -o /etc/apt/keyrings/newrelic-cli.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/newrelic-cli.gpg] https://cli.nr-ext.net/deb/ /" | sudo tee /etc/apt/sources.list.d/newrelic-cli.list
+          sudo apt-get update
+          sudo apt-get install -y nr1
           nr1 update
           nr1 --version
 
@@ -91,9 +102,10 @@ jobs:
     name: lint
     needs: checkout-and-build-pr
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -120,7 +132,7 @@ jobs:
 
       # Download submodule_name artifact
       - name: Download submodule_name artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: submodule_name
       - name: List files in the current directory
@@ -141,15 +153,15 @@ jobs:
             echo "Error: Could not determine submodule name from artifact"
             exit 1
           else
-            echo "SUBMODULE_NAME=$SUB_NAME" >> $GITHUB_ENV
-            echo SUBMODULE_NAME: $SUB_NAME
+            echo "SUBMODULE_NAME=$SUB_NAME" >> "$GITHUB_ENV"
+            echo "SUBMODULE_NAME: $SUB_NAME"
           fi
 
       - name: Setup node
         if: env.SUBMODULE_NAME != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
 
       - name: Install Dependencies
         if: env.SUBMODULE_NAME != ''
@@ -165,9 +177,10 @@ jobs:
     name: test
     needs: checkout-and-build-pr
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -194,7 +207,7 @@ jobs:
 
       # Download submodule_name artifact
       - name: Download submodule_name artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: submodule_name
       - name: List files in the current directory
@@ -215,15 +228,15 @@ jobs:
             echo "Error: Could not determine submodule name from artifact"
             exit 1
           else
-            echo "SUBMODULE_NAME=$SUB_NAME" >> $GITHUB_ENV
-            echo SUBMODULE_NAME: $SUB_NAME
+            echo "SUBMODULE_NAME=$SUB_NAME" >> "$GITHUB_ENV"
+            echo "SUBMODULE_NAME: $SUB_NAME"
           fi
 
       - name: Setup node
         if: env.SUBMODULE_NAME != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
 
       - name: Install Dependencies
         if: env.SUBMODULE_NAME != ''
@@ -239,9 +252,10 @@ jobs:
     name: validate-catalog-requirements
     needs: checkout-and-build-pr
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -268,7 +282,7 @@ jobs:
 
       # Download submodule_name artifact
       - name: Download submodule_name artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: submodule_name
       - name: List files in the current directory
@@ -289,15 +303,15 @@ jobs:
             echo "Error: Could not determine submodule name from artifact"
             exit 1
           else
-            echo "SUBMODULE_NAME=$SUB_NAME" >> $GITHUB_ENV
-            echo SUBMODULE_NAME: $SUB_NAME
+            echo "SUBMODULE_NAME=$SUB_NAME" >> "$GITHUB_ENV"
+            echo "SUBMODULE_NAME: $SUB_NAME"
           fi
 
       - name: Setup node
         if: env.SUBMODULE_NAME != ''
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 26
 
       # Custom action to check for OSS files
       - name: compile files-present-action

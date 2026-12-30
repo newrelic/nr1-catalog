@@ -26,29 +26,52 @@ on:
 permissions:
   contents: read
 
+# Inputs are passed through env rather than interpolated into scripts, so
+# their values can't be interpreted as shell.
 env:
   GIT_AUTHOR_NAME: "nr-opensource-bot"
   GIT_AUTHOR_EMAIL: "opensource+bot@newrelic.com"
   GIT_COMMITTER_NAME: "nr-opensource-bot"
   GIT_COMMITTER_EMAIL: "opensource+bot@newrelic.com"
+  APP_NAME: ${{ inputs.appName }}
+  VERSION: ${{ inputs.version }}
+  REF: ${{ inputs.ref }}
+  USER_NAME: ${{ inputs.user }}
+  ACTION: ${{ inputs.action }}
+  URL: ${{ inputs.url }}
 
 jobs:
   job-check-workflow-dispatch-inputs:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: |
-          echo "appName: ${{ github.event.inputs.appName }}"
-          echo "version: ${{ github.event.inputs.version }}"
-          echo "ref: ${{ github.event.inputs.ref }}"
-          echo "user: ${{ github.event.inputs.user }}"
-          echo "action: ${{ github.event.inputs.action }}"
-          echo "url: ${{ github.event.inputs.url }}"
+          echo "appName: $APP_NAME"
+          echo "version: $VERSION"
+          echo "ref: $REF"
+          echo "user: $USER_NAME"
+          echo "action: $ACTION"
+          echo "url: $URL"
 
   job-create-pull-request:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
+      # appName, version and ref end up in paths, branch names and git
+      # arguments, so reject anything that isn't a plain name
+      - name: Validate inputs
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$APP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "Invalid appName: $APP_NAME"
+          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || fail "Invalid version: $VERSION"
+          [[ "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || fail "Invalid ref: $REF"
+          [[ "$ACTION" == "add" || "$ACTION" == "update" ]] || fail "Invalid action: $ACTION"
+          if [[ "$ACTION" == "add" ]]; then
+            [[ "$URL" =~ ^https://[^[:space:]]+$ ]] || fail "action == add requires an https url"
+          fi
+
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: true
@@ -56,57 +79,47 @@ jobs:
 
       # Create a new branch, Update submodule to the input ref and commit
       - name: Add/Update submodule
+        id: submodule
         run: |
-          git config user.email "${{ env.GIT_AUTHOR_EMAIL }}"
-          git config user.name "${{ env.GIT_AUTHOR_NAME }}"
-
-          # Create branch
-          # git checkout -b ${{ github.event.inputs.appName }}/${{ github.event.inputs.version }}
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git config user.name "$GIT_AUTHOR_NAME"
 
           # Add / Update submodule
           ## If adding, need to `git submodule add` to get the submodule into .gitmodules
-          if [[ "${{ github.event.inputs.action }}" == "add" ]]; then
-            git submodule add ${{ github.event.inputs.url }} apps/${{ github.event.inputs.appName }}
+          if [[ "$ACTION" == "add" ]]; then
+            git submodule add -- "$URL" "apps/$APP_NAME"
           fi
 
           ## Now checkout the ref -- this step is the same regardless of add/update
-          cd apps/${{ github.event.inputs.appName }}
-          git checkout ${{ github.event.inputs.ref }}
-          cd ../..
+          git -C "apps/$APP_NAME" checkout "$REF"
 
           # Commit back to branch
-          git add apps/${{ github.event.inputs.appName }}
+          git add "apps/$APP_NAME"
 
           ## Variable commit message
-          if [[ "${{ github.event.inputs.action }}" == "add" ]]; then
-            git commit -m 'feat: Add ${{ github.event.inputs.appName }} at version ${{ github.event.inputs.version }}'
-            echo "title=feat: Add ${{ github.event.inputs.appName }} at version ${{ github.event.inputs.version }}" >> $GITHUB_ENV
+          if [[ "$ACTION" == "add" ]]; then
+            TITLE="feat: Add $APP_NAME at version $VERSION"
           else
-            git commit -m 'feat(${{ github.event.inputs.appName }}): Update to version ${{ github.event.inputs.version }}'
-            echo "title=feat(${{ github.event.inputs.appName }}): Update to version ${{ github.event.inputs.version }}" >> $GITHUB_ENV
+            TITLE="feat($APP_NAME): Update to version $VERSION"
           fi
+          git commit -m "$TITLE"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
-          echo "::set-output name=commit::true"
-
-      # Open PR using this new branch
+      # Push the branch and open a PR, or update the branch of an existing PR.
+      # The token is only used in this step, rather than persisted by checkout.
       - name: Create Pull Request
-        id: cpr
-        uses: peter-evans/create-pull-request@v3
-        with:
-          token: ${{ secrets.OPENSOURCE_BOT_TOKEN}}
-          committer: ${{ env.GIT_COMMITTER_NAME }} <${{ env.GIT_COMMITTER_EMAIL }}>
-          author: ${{ env.GIT_AUTHOR_NAME }} <${{ env.GIT_AUTHOR_EMAIL }}>
-          branch: ${{ github.event.inputs.appName }}/${{ github.event.inputs.version }}
-          base: master
-          title: ${{ env.title }}
-          body: |
-            Automated PR created via New Relic One Catalog Manager. 
-
-            Initiated by: @${{ github.event.inputs.user }}
-          labels: |
-            Automated PR
-
-      - name: Check outputs
+        env:
+          GH_TOKEN: ${{ secrets.OPENSOURCE_BOT_TOKEN }}
+          TITLE: ${{ steps.submodule.outputs.title }}
         run: |
-          echo "Pull Request Number - ${{ steps.cpr.outputs.pull-request-number }}"
-          echo "Pull Request URL - ${{ steps.cpr.outputs.pull-request-url }}"
+          BRANCH="$APP_NAME/$VERSION"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$BRANCH"
+
+          PR_URL=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base master --state open --json url --jq '.[0].url // empty')
+          if [ -n "$PR_URL" ]; then
+            echo "Updated existing Pull Request - $PR_URL"
+          else
+            BODY=$(printf 'Automated PR created via New Relic One Catalog Manager.\n\nInitiated by: @%s' "$USER_NAME")
+            PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base master --head "$BRANCH" --title "$TITLE" --body "$BODY" --label "Automated PR")
+            echo "Created Pull Request - $PR_URL"
+          fi
